@@ -14,8 +14,10 @@ local min, max, abs, floor = math.min, math.max, math.abs, math.floor
 local format = string.format
 local GetTime = GetTime
 local UnitExists, UnitGUID = UnitExists, UnitGUID
-local UnitCastingInfo, UnitChannelInfo = UnitCastingInfo, UnitChannelInfo
-local GetSpellTexture, GetSpellInfo = GetSpellTexture, GetSpellInfo
+local function UnitCastingInfo(unit) return _G.UnitCastingInfo(unit) end
+local function UnitChannelInfo(unit) return _G.UnitChannelInfo(unit) end
+local function GetSpellTexture(spell) return _G.GetSpellTexture(spell) end
+local function GetSpellInfo(...) return _G.GetSpellInfo(...) end
 
 -- ============================================================================
 -- CONSTANTS AND TEXTURES
@@ -495,6 +497,8 @@ DragonUI_HiddenCastbarParent:Hide()
 -- Store original parents for restore
 local blizzardCastbarOriginalParents = {}
 
+local HookBlizzardCastTextSync
+
 local function HideBlizzardCastbar(unitType, keepParent)
     -- Skip if already hidden
     if CastbarModule.blizzardHidden[unitType] then
@@ -536,6 +540,7 @@ local function HideBlizzardCastbar(unitType, keepParent)
         end)
         frame._dragonUIHooked = true
     end
+    HookBlizzardCastTextSync(unitType, frame)
     
     CastbarModule.blizzardHidden[unitType] = true
 end
@@ -1047,7 +1052,89 @@ local function SetTextMode(unitType, mode)
     end
 end
 
-local function SetCastText(unitType, text)
+local BLIZZ_CAST_TEXT_NAMES = {
+    player = "CastingBarFrameText",
+    target = "TargetFrameSpellBarText",
+    focus = "FocusFrameSpellBarText",
+}
+
+local function HasNonASCII(str)
+    return type(str) == "string" and str:find("[\128-\255]") ~= nil
+end
+
+local function IsZhActive()
+    return (addon.GetActiveLocale and addon.GetActiveLocale() == "zhCN") or (GetLocale and GetLocale() == "zhCN")
+end
+
+local function LocalizeCastSpellName(unitType, spellName, displayName)
+    if type(spellName) ~= "string" or spellName == "" or HasNonASCII(spellName) or not IsZhActive() then
+        return spellName
+    end
+
+    if HasNonASCII(displayName) then return displayName end
+
+    local map = addon.SpellCNMap
+
+    -- 1. Built-in client class/talent translation table (patch-ZZZ.MPQ)
+    local coaCN = _G.COAClassCN
+    if coaCN and type(coaCN.LookupNameCN) == "function" then
+        local ok, cn = pcall(coaCN.LookupNameCN, spellName)
+        if ok and HasNonASCII(cn) then
+            if map then map[spellName] = cn end
+            return cn
+        end
+    end
+
+    -- 2. Shared session cache (populated from spellbook/tooltip/castbar sync)
+    if map and map[spellName] then
+        return map[spellName]
+    end
+
+    -- 3. Blizzard original castbar text (in case client hooks localized it directly)
+    local blizzTextObj = _G[BLIZZ_CAST_TEXT_NAMES[unitType]]
+    local blizzText = blizzTextObj and blizzTextObj.GetText and blizzTextObj:GetText()
+    if HasNonASCII(blizzText) then
+        if map then map[spellName] = blizzText end
+        return blizzText
+    end
+
+    -- 4. Optional item/mount translation addons (safe when absent)
+    for _, lib in ipairs({ _G.HM_LibTranslation, _G.CoAItemCN }) do
+        if lib and type(lib.ItemToCN) == "function" then
+            local ok, cn = pcall(lib.ItemToCN, lib, spellName)
+            if ok and HasNonASCII(cn) then
+                if map then map[spellName] = cn end
+                return cn
+            end
+        end
+    end
+
+    return spellName
+end
+
+local SetCastText
+
+HookBlizzardCastTextSync = function(unitType, blizzFrame)
+    if not blizzFrame or blizzFrame._duiTextSyncHooked then return end
+    local textObj = _G[BLIZZ_CAST_TEXT_NAMES[unitType]]
+    if not (textObj and textObj.SetText) then return end
+    blizzFrame._duiTextSyncHooked = true
+    hooksecurefunc(textObj, "SetText", function(_, newText)
+        if not IsZhActive() or not HasNonASCII(newText) then return end
+        local frames = CastbarModule.frames[unitType]
+        local castbar = frames and frames.castbar
+        if not (castbar and (castbar.castingEx or castbar.channelingEx)) then return end
+        if castbar.spellName and not HasNonASCII(castbar.spellName) then
+            addon.SpellCNMap = addon.SpellCNMap or {}
+            addon.SpellCNMap[castbar.spellName] = newText
+        end
+        if SetCastText then
+            SetCastText(unitType, newText)
+        end
+    end)
+end
+
+SetCastText = function(unitType, text)
     local cfg = GetConfig(unitType)
     if not cfg then
         return
@@ -1478,13 +1565,13 @@ end
 -- ============================================================================
 
 function CastbarModule:HandleCastStart_Simple(unitType, unit, isChanneling)
-    local spell, icon, startTime, endTime, notInterruptible, castID
+    local spell, displayName, icon, startTime, endTime, notInterruptible, castID
 
     if isChanneling then
-        spell, _, _, icon, startTime, endTime, _, notInterruptible = UnitChannelInfo(unit)
+        spell, _, displayName, icon, startTime, endTime, _, notInterruptible = UnitChannelInfo(unit)
         castID = nil -- UnitChannelInfo has no castID in 3.3.5a
     else
-        spell, _, _, icon, startTime, endTime, _, castID, notInterruptible = UnitCastingInfo(unit)
+        spell, _, displayName, icon, startTime, endTime, _, castID, notInterruptible = UnitCastingInfo(unit)
     end
     
     if not spell then
@@ -1591,7 +1678,7 @@ function CastbarModule:HandleCastStart_Simple(unitType, unit, isChanneling)
         frames.flash:Hide()
     end
     
-    SetCastText(unitType, spell)
+    SetCastText(unitType, LocalizeCastSpellName(unitType, spell, displayName))
     
     -- Non-interruptible visuals (target/focus only — player casts are always interruptible in 3.3.5a)
     if unitType ~= "player" then
